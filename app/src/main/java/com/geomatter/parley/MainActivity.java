@@ -7,6 +7,16 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.media.projection.MediaProjectionManager;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import androidx.core.content.FileProvider;
+import java.io.File;
 import android.net.Uri;
 import android.os.Bundle;
 import android.webkit.CookieManager;
@@ -28,7 +38,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Parley: a full-window wrapper around the Claude web app (claude.ai) for Meta Quest.
+ * Claude Vision (fork of Parley): a full-window wrapper around the Claude web app (claude.ai) for Meta Quest.
+ * Adds a "Снимок" button: captures the current view and offers it to claude.ai
+ * through the page's own file picker. The user still presses Send.
  * Not affiliated with or endorsed by Anthropic.
  */
 public class MainActivity extends Activity {
@@ -36,12 +48,13 @@ public class MainActivity extends Activity {
     private static final String START_URL = "https://claude.ai/new";
     private static final int FILE_CHOOSER_REQUEST = 1001;
     private static final int MIC_PERMISSION_REQUEST = 1002;
+    private static final int CAPTURE_REQUEST = 1003;
 
     // The release workflow publishes version.txt (the build number) next to each APK.
     private static final String LATEST_VERSION_URL =
-            "https://github.com/GeoMatter/Parley/releases/latest/download/version.txt";
+            "https://github.com/hasanagha15/Parley/releases/latest/download/version.txt";
     private static final String RELEASES_PAGE_URL =
-            "https://github.com/GeoMatter/Parley/releases/latest";
+            "https://github.com/hasanagha15/Parley/releases/latest";
 
     // Domains that stay inside the app. Everything else opens in the Quest browser.
     private static final String[] INTERNAL_DOMAINS = {
@@ -52,6 +65,12 @@ public class MainActivity extends Activity {
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
     private PermissionRequest pendingMicRequest;
+    private Button snapButton;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    // Snapshot waiting to be handed to the next file picker the page opens.
+    private Uri pendingSnapshot;
+    private boolean snapAfterGrant;
+    private Runnable pickerHint;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -59,7 +78,27 @@ public class MainActivity extends Activity {
 
         webView = new WebView(this);
         webView.setBackgroundColor(Color.parseColor("#1F1E1D"));
-        setContentView(webView);
+        FrameLayout root = new FrameLayout(this);
+        root.addView(webView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        snapButton = makeSnapButton();
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END);
+        int m = dp(12);
+        lp.setMargins(m, dp(64), m, m);
+        root.addView(snapButton, lp);
+        setContentView(root);
+
+        CaptureService.listener = (running, error) -> {
+            if (error != null) {
+                snapAfterGrant = false;
+                toast(error);
+            } else if (running && snapAfterGrant) {
+                snapAfterGrant = false;
+                ui.postDelayed(this::takeSnapshot, 600); // let the first frames arrive
+            }
+        };
 
         configureWebView();
 
@@ -75,7 +114,7 @@ public class MainActivity extends Activity {
 
     /** Shows the installed version for a couple of seconds on launch. */
     private void showVersion() {
-        Toast.makeText(this, "Parley " + BuildConfig.VERSION_NAME + " (build " + BuildConfig.VERSION_CODE + ")",
+        Toast.makeText(this, "Claude Vision " + BuildConfig.VERSION_NAME + " (build " + BuildConfig.VERSION_CODE + ")",
                 Toast.LENGTH_SHORT).show();
     }
 
@@ -128,6 +167,16 @@ public class MainActivity extends Activity {
                     filePathCallback.onReceiveValue(null);
                 }
                 filePathCallback = callback;
+                if (pendingSnapshot != null) {
+                    // The page opened its picker right after "Снимок": hand it the snapshot.
+                    if (pickerHint != null) ui.removeCallbacks(pickerHint);
+                    Uri snap = pendingSnapshot;
+                    pendingSnapshot = null;
+                    filePathCallback.onReceiveValue(new Uri[]{snap});
+                    filePathCallback = null;
+                    toast("Снимок прикреплён. Напишите вопрос и отправьте.");
+                    return true;
+                }
                 try {
                     startActivityForResult(params.createIntent(), FILE_CHOOSER_REQUEST);
                 } catch (ActivityNotFoundException e) {
@@ -193,6 +242,80 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---- Snapshot ("Снимок") ----
+
+    private Button makeSnapButton() {
+        Button b = new Button(this);
+        b.setText("\uD83D\uDCF7  Снимок");
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(16);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#D97757"));
+        bg.setCornerRadius(dp(22));
+        b.setBackground(bg);
+        b.setPadding(dp(18), dp(8), dp(18), dp(8));
+        b.setElevation(dp(6));
+        b.setOnClickListener(v -> onSnapClicked());
+        return b;
+    }
+
+    private void onSnapClicked() {
+        if (CaptureService.instance != null) {
+            takeSnapshot();
+            return;
+        }
+        // First use in this session: Android asks once for screen-capture consent.
+        snapAfterGrant = true;
+        try {
+            MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
+            startActivityForResult(mpm.createScreenCaptureIntent(), CAPTURE_REQUEST);
+        } catch (ActivityNotFoundException e) {
+            snapAfterGrant = false;
+            toast("Захват экрана недоступен на этом устройстве.");
+        }
+    }
+
+    private void takeSnapshot() {
+        CaptureService svc = CaptureService.instance;
+        if (svc == null) {
+            toast("Захват экрана не запущен.");
+            return;
+        }
+        // Hide the button so it doesn't appear in the shot.
+        snapButton.setVisibility(View.INVISIBLE);
+        ui.postDelayed(() -> svc.snapshot(new File(getCacheDir(), "snapshots"), file -> {
+            snapButton.setVisibility(View.VISIBLE);
+            if (file == null) {
+                toast("Кадр ещё не получен, попробуйте снова.");
+                return;
+            }
+            pendingSnapshot = FileProvider.getUriForFile(this, getPackageName() + ".files", file);
+            openPagePicker();
+        }), 250);
+    }
+
+    /** Asks claude.ai to open its own file input; the picker then receives the snapshot. */
+    private void openPagePicker() {
+        webView.evaluateJavascript(
+                "(function(){var i=document.querySelector('input[type=file]');"
+                        + "if(!i)return 'none';i.click();return 'ok';})()", null);
+        pickerHint = () -> {
+            if (pendingSnapshot != null) {
+                toast("Снимок готов. Нажмите «+» / скрепку → «Добавить файлы» — он подставится сам.");
+            }
+        };
+        ui.postDelayed(pickerHint, 1500);
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private void toast(String msg) {
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+    }
+
     /** Quietly checks GitHub for a newer build and offers it. Any failure is ignored. */
     private void checkForUpdate() {
         new Thread(() -> {
@@ -226,7 +349,7 @@ public class MainActivity extends Activity {
         if (isFinishing() || isDestroyed()) return;
         new AlertDialog.Builder(this)
                 .setTitle("Update available")
-                .setMessage("A newer version of Parley is out. You have " + BuildConfig.VERSION_NAME
+                .setMessage("A newer version of Claude Vision is out. You have " + BuildConfig.VERSION_NAME
                         + " (build " + BuildConfig.VERSION_CODE + "). Update it through SideQuest, or download it from the release page.")
                 .setPositiveButton("View release", (d, w) -> openExternally(Uri.parse(RELEASES_PAGE_URL)))
                 .setNegativeButton("Later", null)
@@ -280,6 +403,17 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == CAPTURE_REQUEST) {
+            if (resultCode == RESULT_OK && data != null) {
+                startForegroundService(new Intent(this, CaptureService.class)
+                        .putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
+                        .putExtra(CaptureService.EXTRA_RESULT_DATA, data));
+            } else {
+                snapAfterGrant = false;
+                toast("Без разрешения на захват экрана снимок сделать нельзя.");
+            }
+            return;
+        }
         if (requestCode == FILE_CHOOSER_REQUEST && filePathCallback != null) {
             filePathCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data));
             filePathCallback = null;
@@ -327,6 +461,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        CaptureService.listener = null;
+        if (isFinishing() && CaptureService.instance != null) {
+            CaptureService.instance.stopCapture();
+        }
         if (pendingMicRequest != null) {
             pendingMicRequest.deny();
             pendingMicRequest = null;

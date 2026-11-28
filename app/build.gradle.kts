@@ -13,7 +13,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.geomatter.parley"
+        applicationId = "com.hasanagha15.claudevision"
         minSdk = 29
         targetSdk = 34
         versionCode = ciVersionCode
@@ -51,4 +51,8 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+}
+
+dependencies {
+    implementation("androidx.core:core:1.13.1")
 }
